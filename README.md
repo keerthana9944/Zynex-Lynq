@@ -254,7 +254,3 @@ LYNQ can be extended into a larger emergency communication ecosystem by introduc
 - Improved routing across larger device networks.
 - Support for additional mobile platforms.
 
-## 15. Disclaimer
-
-LYNQ is a hackathon prototype intended to demonstrate an alternative emergency communication approach. It is not a replacement for official emergency services or existing communication infrastructure. It cannot guarantee uninterrupted communication or emergency message delivery in all disaster conditions.
-

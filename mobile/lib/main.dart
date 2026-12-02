@@ -60,6 +60,8 @@ class _HomeScreenState extends State<HomeScreen> {
   final Map<String, String> discoveredDevices = {};
   final Set<String> connectedDevices = {};
 
+  final Set<String> connectionAttempts = {};
+
   final List<Map<String, dynamic>> receivedMessages = [];
 
   final List<Map<String, dynamic>> categories = [
@@ -81,64 +83,70 @@ class _HomeScreenState extends State<HomeScreen> {
     },
   ];
 
-  // Request the permissions required for nearby communication.
+  @override
+  void initState() {
+    super.initState();
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      startNearby();
+    });
+  }
+
+  // Request permissions required for nearby communication.
   Future<bool> requestNearbyPermissions() async {
-    try {
-      // GPS permission
-      LocationPermission locationPermission =
-          await Geolocator.checkPermission();
+  try {
+    LocationPermission locationPermission =
+        await Geolocator.checkPermission();
 
-      if (locationPermission == LocationPermission.denied) {
-        locationPermission =
-            await Geolocator.requestPermission();
-      }
+    if (locationPermission == LocationPermission.denied) {
+      locationPermission = await Geolocator.requestPermission();
+    }
 
-      if (locationPermission == LocationPermission.denied ||
-          locationPermission == LocationPermission.deniedForever) {
-        _showMessage('Location permission is required.');
-        return false;
-      }
-
-      // Bluetooth permissions
-      final bluetoothResults = await [
-        Permission.bluetoothAdvertise,
-        Permission.bluetoothConnect,
-        Permission.bluetoothScan,
-      ].request();
-
-      final bluetoothGranted = bluetoothResults.values.every(
-        (permission) => permission.isGranted,
-      );
-
-      if (!bluetoothGranted) {
-        _showMessage('Please grant Bluetooth permissions.');
-        return false;
-      }
-
-      // Nearby Wi-Fi permission
-      final nearbyWifi =
-          await Permission.nearbyWifiDevices.request();
-
-      if (!nearbyWifi.isGranted) {
-        _showMessage('Please grant Nearby Devices permission.');
-        return false;
-      }
-
-      // Nearby Connections works more reliably with Location enabled.
-      final locationEnabled =
-          await Geolocator.isLocationServiceEnabled();
-
-      if (!locationEnabled) {
-        _showMessage('Please turn on Location/GPS.');
-        return false;
-      }
-
-      return true;
-    } catch (e) {
-      _showMessage('Permission error: $e');
+    if (locationPermission == LocationPermission.denied ||
+        locationPermission == LocationPermission.deniedForever) {
+      _showMessage('Location permission is required.');
       return false;
     }
+
+    final bluetoothResults = await [
+      Permission.bluetoothScan,
+      Permission.bluetoothConnect,
+      Permission.bluetoothAdvertise,
+    ].request();
+
+    final bluetoothGranted = bluetoothResults.values.every(
+      (permission) => permission.isGranted,
+    );
+
+    if (!bluetoothGranted) {
+      _showMessage(
+        'Please grant Bluetooth Scan, Connect and Advertise permissions.',
+      );
+      return false;
+    }
+
+    final nearbyWifi =
+        await Permission.nearbyWifiDevices.request();
+
+    if (!nearbyWifi.isGranted) {
+      _showMessage('Please grant Nearby Devices permission.');
+      return false;
+    }
+
+    final locationEnabled =
+        await Geolocator.isLocationServiceEnabled();
+
+    if (!locationEnabled) {
+      _showMessage('Please turn on Location/GPS.');
+      return false;
+    }
+
+    return true;
+  } catch (e) {
+    _showMessage('Permission error: $e');
+    return false;
   }
+}
 
   // Start advertising and discovering nearby LYNQ phones.
   Future<void> startNearby() async {
@@ -177,6 +185,13 @@ class _HomeScreenState extends State<HomeScreen> {
             setState(() {
               discoveredDevices[id] = name;
             });
+
+            if (deviceName.compareTo(name) < 0 &&
+               !connectedDevices.contains(id) &&
+               !connectionAttempts.contains(id)) {
+             connectionAttempts.add(id);
+             connectToDevice(id);
+            }
           }
         },
         onEndpointLost: (id) {
@@ -231,6 +246,12 @@ class _HomeScreenState extends State<HomeScreen> {
   // Handle an incoming connection request.
   void handleConnectionRequest(String id, ConnectionInfo info) {
     if (!mounted) return;
+
+    if (info.endpointName.startsWith('LYNQ-')) {
+      acceptConnection(id);
+    } else {
+      nearby.rejectConnection(id);
+    }
 
     showDialog(
       context: context,
@@ -316,7 +337,8 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       if (status == Status.CONNECTED) {
         connectedDevices.add(id);
-        connectionStatus = 'Connected to ${connectedDevices.length} device(s)';
+        connectionStatus =
+            'Connected to ${connectedDevices.length} device(s)';
       } else {
         connectedDevices.remove(id);
         connectionStatus = 'Connection unsuccessful';
@@ -370,7 +392,9 @@ class _HomeScreenState extends State<HomeScreen> {
         await nearby.sendBytesPayload(endpointId, bytes);
         successfulAttempts++;
       } catch (e) {
-        _showMessage('Could not send to a connected device: $e');
+        _showMessage(
+          'Could not send to a connected device: $e',
+        );
       }
     }
 
