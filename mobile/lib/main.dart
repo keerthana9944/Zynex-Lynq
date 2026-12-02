@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:nearby_connections/nearby_connections.dart';
 import 'package:permission_handler/permission_handler.dart';
 
@@ -51,6 +53,11 @@ class _HomeScreenState extends State<HomeScreen> {
   Position? currentPosition;
   bool isLoadingLocation = false;
   String? locationError;
+
+  final MapController _mapController = MapController();
+  
+  LatLng? selectedSOSLocation;
+  String? selectedSOSSender;
 
   bool isAdvertising = false;
   bool isDiscovering = false;
@@ -423,6 +430,16 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         currentPosition = position;
       });
+
+      if (selectedSOSLocation == null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          _mapController.move(
+            LatLng(position.latitude, position.longitude),
+            15,
+          );
+        });
+      }
     } catch (e) {
       if (!mounted) return;
 
@@ -842,70 +859,117 @@ class _HomeScreenState extends State<HomeScreen> {
 
               const SizedBox(height: 25),
 
-              // GPS location
-              InkWell(
-                onTap: getCurrentLocation,
-                borderRadius: BorderRadius.circular(15),
-                child: _sectionCard(
-                  child: Row(
-                    children: [
-                      const Icon(
-                        Icons.location_on_outlined,
-                        color: Color(0xFF1769AA),
-                        size: 27,
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment:
-                              CrossAxisAlignment.start,
+              // GPS location with map preview and SOS sender marker
+              _sectionCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Row(
                           children: [
-                            const Text(
+                            Icon(
+                              Icons.location_on,
+                              color: Color(0xFF1769AA),
+                            ),
+                            SizedBox(width: 8),
+                            Text(
                               'Your Location',
                               style: TextStyle(
                                 fontWeight: FontWeight.bold,
-                                fontSize: 14,
+                                fontSize: 15,
                               ),
                             ),
-                            const SizedBox(height: 4),
-                            if (isLoadingLocation)
-                              const Text(
-                                'Fetching location...',
-                                style: TextStyle(fontSize: 12),
-                              )
-                            else if (currentPosition != null)
-                              Text(
-                                'Lat: ${currentPosition!.latitude.toStringAsFixed(5)}\n'
-                                'Long: ${currentPosition!.longitude.toStringAsFixed(5)}',
-                                style: const TextStyle(
-                                  color: Colors.green,
-                                  fontSize: 12,
+                          ],
+                        ),
+                        IconButton(
+                          onPressed: isLoadingLocation
+                              ? null
+                              : getCurrentLocation,
+                          icon: const Icon(Icons.refresh),
+                          tooltip: 'Refresh location',
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: SizedBox(
+                        height: 190,
+                        child: FlutterMap(
+                          mapController: _mapController,
+                          options: MapOptions(
+                            initialCenter: selectedSOSLocation ??
+                                (currentPosition != null
+                                    ? LatLng(
+                                        currentPosition!.latitude,
+                                        currentPosition!.longitude,
+                                      )
+                                    : const LatLng(20.5937, 78.9629)),
+                            initialZoom: 15,
+                          ),
+                          children: [
+                            TileLayer(
+                              urlTemplate:
+                                  'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                              userAgentPackageName: 'com.zynex.lynq',
+                            ),
+                            MarkerLayer(
+                              markers: [
+                                if (currentPosition != null)
+                                  Marker(
+                                    point: LatLng(
+                                      currentPosition!.latitude,
+                                      currentPosition!.longitude,
+                                    ),
+                                    width: 45,
+                                    height: 45,
+                                    child: const Icon(
+                                      Icons.my_location,
+                                      color: Colors.blue,
+                                      size: 35,
+                                    ),
+                                  ),
+                                if (selectedSOSLocation != null)
+                                  Marker(
+                                    point: selectedSOSLocation!,
+                                    width: 50,
+                                    height: 50,
+                                    child: const Icon(
+                                      Icons.location_on,
+                                      color: Colors.red,
+                                      size: 45,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            RichAttributionWidget(
+                              attributions: [
+                                TextSourceAttribution(
+                                  'OpenStreetMap contributors',
                                 ),
-                              )
-                            else
-                              Text(
-                                locationError ??
-                                    'Tap to get your location',
-                                style: const TextStyle(
-                                  color: Colors.blueGrey,
-                                  fontSize: 12,
-                                ),
-                              ),
+                              ],
+                            ),
                           ],
                         ),
                       ),
-                      if (isLoadingLocation)
-                        const SizedBox(
-                          height: 20,
-                          width: 20,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                          ),
-                        )
-                      else
-                        const Icon(Icons.refresh),
-                    ],
-                  ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      selectedSOSLocation != null
+                          ? 'SOS location: ${selectedSOSSender ?? 'Sender'}'
+                          : currentPosition != null
+                              ? 'Your current position on the map'
+                              : isLoadingLocation
+                                  ? 'Fetching your location...'
+                                  : locationError ?? 'Waiting for location. You can still open an SOS location.',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: Colors.blueGrey,
+                      ),
+                    ),
+                  ],
                 ),
               ),
 
@@ -935,7 +999,40 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
 
               ...receivedMessages.map((message) {
-                return Container(
+                return InkWell(
+                  borderRadius: BorderRadius.circular(15),
+                  onTap: () {
+                    final latitude = message['latitude'];
+                    final longitude = message['longitude'];
+
+                    if (latitude is! num || longitude is! num) {
+                      _showMessage(
+                        'Location is unavailable for this SOS.',
+                      );
+                      return;
+                    }
+
+                    final location = LatLng(
+                      latitude.toDouble(),
+                      longitude.toDouble(),
+                    );
+
+                    setState(() {
+                      selectedSOSLocation = location;
+                      selectedSOSSender = message['sender']?.toString();
+                    });
+
+                    // Move the map after the selected SOS marker is rebuilt.
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (!mounted) return;
+                      _mapController.move(location, 15);
+                    });
+
+                    _showMessage(
+                      'Showing ${message['sender']} location on map.',
+                    );
+                  },
+                child: Container(
                   margin: const EdgeInsets.only(bottom: 10),
                   child: _sectionCard(
                     child: Column(
@@ -972,6 +1069,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ],
                     ),
+                  ),
                   ),
                 );
               }),
