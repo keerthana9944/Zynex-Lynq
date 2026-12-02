@@ -101,7 +101,6 @@ class _HomeScreenState extends State<HomeScreen> {
 
       // Bluetooth permissions
       final bluetoothResults = await [
-        Permission.bluetooth,
         Permission.bluetoothAdvertise,
         Permission.bluetoothConnect,
         Permission.bluetoothScan,
