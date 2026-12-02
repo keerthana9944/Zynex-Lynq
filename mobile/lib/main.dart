@@ -157,6 +157,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
     if (!permissionsGranted || !mounted) return;
 
+    await getCurrentLocation();
+
     try {
       final advertisingStarted =
           await nearby.startAdvertising(
@@ -239,11 +241,12 @@ class _HomeScreenState extends State<HomeScreen> {
 
       _showMessage('Connection request sent.');
     } catch (e) {
+      connectionAttempts.remove(endpointId);
       _showMessage('Connection request failed: $e');
     }
   }
 
-  // Handle an incoming connection request.
+  // Automatically accept connections from LYNQ devices.
   void handleConnectionRequest(String id, ConnectionInfo info) {
     if (!mounted) return;
 
@@ -252,60 +255,6 @@ class _HomeScreenState extends State<HomeScreen> {
     } else {
       nearby.rejectConnection(id);
     }
-
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) {
-        return AlertDialog(
-          title: const Text('Connection Request'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('${info.endpointName} wants to connect.'),
-              const SizedBox(height: 12),
-              const Text('Authentication code:'),
-              const SizedBox(height: 5),
-              SelectableText(
-                info.authenticationToken,
-                style: const TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                  letterSpacing: 3,
-                ),
-              ),
-              const SizedBox(height: 8),
-              const Text(
-                'Only accept if the other phone displays the same code.',
-                style: TextStyle(fontSize: 12),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () async {
-                Navigator.pop(dialogContext);
-
-                try {
-                  await nearby.rejectConnection(id);
-                } catch (e) {
-                  _showMessage('Could not reject connection: $e');
-                }
-              },
-              child: const Text('Reject'),
-            ),
-            ElevatedButton(
-              onPressed: () {
-                Navigator.pop(dialogContext);
-                acceptConnection(id);
-              },
-              child: const Text('Accept'),
-            ),
-          ],
-        );
-      },
-    );
   }
 
   // Accept a connection and listen for incoming messages.
@@ -334,6 +283,8 @@ class _HomeScreenState extends State<HomeScreen> {
   void handleConnectionResult(String id, Status status) {
     if (!mounted) return;
 
+    connectionAttempts.remove(id);
+
     setState(() {
       if (status == Status.CONNECTED) {
         connectedDevices.add(id);
@@ -350,6 +301,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void handleDisconnection(String id) {
     if (!mounted) return;
+
+    connectionAttempts.remove(id);
 
     setState(() {
       connectedDevices.remove(id);
