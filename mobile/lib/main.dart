@@ -83,7 +83,7 @@ class _HomeScreenState extends State<HomeScreen> {
   // Tracks SOS messages already processed by this device.
   final Set<String> processedMessageIds = {};
 
-  // Maximum number of forwarding hops.
+  // Maximum number of forwarding hops for an SOS message.
   static const int maxHops = 5;
 
   final List<Map<String, dynamic>> categories = [
@@ -438,10 +438,11 @@ class _HomeScreenState extends State<HomeScreen> {
       );
       return;
     }
+
     final messageId =
         '${DateTime.now().millisecondsSinceEpoch}-${Random().nextInt(9999)}';
 
-    // Mark this message as already processed by the sender.
+    // Mark the original message as processed on the sender.
     processedMessageIds.add(messageId);
 
     final message = {
@@ -480,28 +481,31 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   // Receive, display and forward SOS messages.
-  Future<void> receiveSOSMessage(String endpointId, Uint8List bytes,) async {
+  Future<void> receiveSOSMessage(
+    String endpointId,
+    Uint8List bytes,
+  ) async {
     try {
       final decoded = jsonDecode(utf8.decode(bytes));
 
-      if (decoded is! Map<String, dynamic> || decoded['type'] != 'SOS') {
+      if (decoded is! Map<String, dynamic> ||
+          decoded['type'] != 'SOS') {
         return;
       }
 
       final messageId = decoded['messageId']?.toString();
 
-      // Reject messages without an ID.
+      // Reject messages without a unique ID.
       if (messageId == null || messageId.isEmpty) {
         return;
-     }
+      }
 
-      // Prevent duplicate messages and forwarding loops.
+      // Prevent duplicate display and forwarding loops.
       if (processedMessageIds.contains(messageId)) {
         debugPrint('Duplicate SOS ignored: $messageId');
         return;
       }
 
-      // Mark this message as processed.
       processedMessageIds.add(messageId);
 
       final hopCount = decoded['hopCount'] is num
@@ -510,14 +514,12 @@ class _HomeScreenState extends State<HomeScreen> {
 
       if (!mounted) return;
 
-      // Display the received SOS.
+      // Display the original SOS details without changing the sender.
       setState(() {
         receivedMessages.insert(0, decoded);
       });
 
-      _showMessage(
-        'SOS received: ${decoded['category']}',
-      );
+      _showReceivedSOSNotification(decoded);
 
       // Stop forwarding when the maximum hop count is reached.
       if (hopCount >= maxHops) {
@@ -525,7 +527,6 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
 
-      // Forward the original SOS with an increased hop count.
       final forwardedMessage = {
         ...decoded,
         'hopCount': hopCount + 1,
@@ -537,7 +538,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
       int forwardedCount = 0;
 
-      // Forward to every connected device except the sender.
+      // Forward to every connected device except the device that sent it.
       for (final connectedId in connectedDevices.toList()) {
         if (connectedId == endpointId) {
           continue;
@@ -548,12 +549,9 @@ class _HomeScreenState extends State<HomeScreen> {
             connectedId,
             forwardedBytes,
           );
-
           forwardedCount++;
         } catch (e) {
-          debugPrint(
-            'Could not forward SOS to $connectedId: $e',
-          );
+          debugPrint('Could not forward SOS to $connectedId: $e');
         }
       }
 
@@ -565,6 +563,124 @@ class _HomeScreenState extends State<HomeScreen> {
       debugPrint('Error processing SOS: $e');
       _showMessage('Received an unreadable message.');
     }
+  }
+
+  // Show received SOS notification at the top of the screen.
+  void _showReceivedSOSNotification(
+    Map<String, dynamic> message,
+  ) {
+    if (!mounted) return;
+
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentMaterialBanner();
+
+    messenger.showMaterialBanner(
+      MaterialBanner(
+        backgroundColor: const Color(0xFFEAF3FC),
+        leading: const Icon(
+          Icons.warning_rounded,
+          color: Colors.red,
+          size: 28,
+        ),
+        content: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'New SOS Received',
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                color: Color(0xFF17324D),
+              ),
+            ),
+            const SizedBox(height: 3),
+            Text(
+              '${message['category'] ?? 'Emergency'} • '
+              '${message['sender'] ?? 'Unknown device'}',
+              style: const TextStyle(fontSize: 12),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              messenger.hideCurrentMaterialBanner();
+              _showSOSDetails(message);
+            },
+            child: const Text('VIEW'),
+          ),
+          TextButton(
+            onPressed: messenger.hideCurrentMaterialBanner,
+            child: const Text('DISMISS'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // Display complete SOS information in a popup.
+  void _showSOSDetails(
+    Map<String, dynamic> message,
+  ) {
+    final latitude = message['latitude'];
+    final longitude = message['longitude'];
+    final hasLocation = latitude is num && longitude is num;
+
+    final timestamp = DateTime.tryParse(
+      message['timestamp']?.toString() ?? '',
+    );
+
+    final readableTime = timestamp == null
+        ? 'Time unavailable'
+        : '${timestamp.day.toString().padLeft(2, '0')}/'
+          '${timestamp.month.toString().padLeft(2, '0')}/'
+          '${timestamp.year}  '
+          '${timestamp.hour.toString().padLeft(2, '0')}:'
+          '${timestamp.minute.toString().padLeft(2, '0')}';
+
+    showDialog(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('Emergency Details'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Category: ${message['category'] ?? 'Unknown'}'),
+              const SizedBox(height: 12),
+              Text('Sender: ${message['sender'] ?? 'Unknown'}'),
+              const SizedBox(height: 12),
+              Text('Time: $readableTime'),
+              const SizedBox(height: 12),
+              Text(
+                hasLocation
+                    ? 'Latitude: $latitude\nLongitude: $longitude'
+                    : 'Location unavailable',
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('CLOSE'),
+            ),
+            if (hasLocation)
+              ElevatedButton(
+                onPressed: () {
+                  Navigator.pop(dialogContext);
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted) {
+                      _showSOSLocation(message);
+                    }
+                  });
+                },
+                child: const Text('VIEW LOCATION'),
+              ),
+          ],
+        );
+      },
+    );
   }
 
   // Get current GPS location.
@@ -646,7 +762,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  // Move the map to the location included in an SOS message.
+  // Open a full-screen map at the SOS sender's location.
   void _showSOSLocation(Map<String, dynamic> message) {
     final latitude = message['latitude'];
     final longitude = message['longitude'];
@@ -666,14 +782,44 @@ class _HomeScreenState extends State<HomeScreen> {
       selectedSOSSender = message['sender']?.toString();
     });
 
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-
-      _mapController.move(location, 15);
-    });
-
-    _showMessage(
-      'Showing ${message['sender']} location on the map.',
+    showDialog(
+      context: context,
+      builder: (dialogContext) {
+        return Dialog.fullscreen(
+          child: Scaffold(
+            appBar: AppBar(
+              title: Text(
+                '${message['sender'] ?? 'SOS'} Location',
+              ),
+              leading: IconButton(
+                icon: const Icon(Icons.close),
+                onPressed: () => Navigator.pop(dialogContext),
+              ),
+            ),
+            body: FlutterMap(
+              options: MapOptions(
+                initialCenter: location,
+                initialZoom: 16,
+              ),
+              children: [
+                ..._buildMapLayers(),
+                const Positioned(
+                  left: 12,
+                  bottom: 12,
+                  child: Text(
+                    '© OpenStreetMap contributors',
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: Colors.black54,
+                      backgroundColor: Colors.white70,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -944,7 +1090,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       ...discoveredDevices.entries
                           .where(
                             (entry) =>
-                                !connectedDevices.contains(entry.key),
+                                !connectedDevices.contains(entry.key) &&
+                                !connectionAttempts.contains(entry.key),
                           )
                           .map(
                         (entry) => ListTile(
@@ -964,27 +1111,6 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ],
 
-                    if (connectedDevices.isNotEmpty)
-                      Align(
-                        alignment: Alignment.centerRight,
-                        child: TextButton.icon(
-                          onPressed: () async {
-                            await nearby.stopAllEndpoints();
-
-                            if (!mounted) return;
-
-                            setState(() {
-                              connectedDevices.clear();
-                              connectionStatus = 'Not connected';
-                            });
-                          },
-                          icon: const Icon(
-                            Icons.link_off,
-                            size: 17,
-                          ),
-                          label: const Text('Disconnect all'),
-                        ),
-                      ),
                   ],
                 ),
               ),
@@ -1103,46 +1229,6 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
 
-                    const SizedBox(height: 10),
-
-                    SizedBox(
-                      width: double.infinity,
-                      child: OutlinedButton.icon(
-                        onPressed: isLoadingOfflineMap
-                            ? null
-                            : loadOfflineMap,
-                        icon: isLoadingOfflineMap
-                            ? const SizedBox(
-                                width: 17,
-                                height: 17,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : const Icon(
-                                Icons.download_for_offline,
-                              ),
-                        label: Text(
-                          isLoadingOfflineMap
-                              ? 'Loading map...'
-                              : isOfflineMapLoaded
-                                  ? 'Change Offline Map'
-                                  : 'Load Offline City Map',
-                        ),
-                      ),
-                    ),
-
-                    if (isOfflineMapLoaded)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 5),
-                        child: Text(
-                          'Offline map ready: $offlineMapName',
-                          style: const TextStyle(
-                            color: Colors.green,
-                            fontSize: 11,
-                          ),
-                        ),
-                      ),
                   ],
                 ),
               ),
