@@ -1,13 +1,17 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:flutter_map_mbtiles/flutter_map_mbtiles.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:nearby_connections/nearby_connections.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:path_provider/path_provider.dart';
 
 void main() {
   runApp(const LynqApp());
@@ -55,9 +59,15 @@ class _HomeScreenState extends State<HomeScreen> {
   String? locationError;
 
   final MapController _mapController = MapController();
-  
+
   LatLng? selectedSOSLocation;
   String? selectedSOSSender;
+
+  // Offline map variables
+  MbTilesTileProvider? _offlineTileProvider;
+  bool isOfflineMapLoaded = false;
+  String? offlineMapName;
+  bool isLoadingOfflineMap = false;
 
   bool isAdvertising = false;
   bool isDiscovering = false;
@@ -66,10 +76,15 @@ class _HomeScreenState extends State<HomeScreen> {
 
   final Map<String, String> discoveredDevices = {};
   final Set<String> connectedDevices = {};
-
   final Set<String> connectionAttempts = {};
 
   final List<Map<String, dynamic>> receivedMessages = [];
+
+  // Tracks SOS messages already processed by this device.
+  final Set<String> processedMessageIds = {};
+
+  // Maximum number of forwarding hops.
+  static const int maxHops = 5;
 
   final List<Map<String, dynamic>> categories = [
     {
@@ -96,64 +111,158 @@ class _HomeScreenState extends State<HomeScreen> {
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       startNearby();
+      restoreOfflineMap();
     });
   }
 
+  // Restore a previously loaded offline map after app restart.
+  Future<void> restoreOfflineMap() async {
+    try {
+      final directory = await getApplicationDocumentsDirectory();
+      final mapFile = File('${directory.path}/lynq_city.mbtiles');
+
+      if (!await mapFile.exists()) return;
+
+      final provider = MbTilesTileProvider.fromPath(
+        path: mapFile.path,
+      );
+
+      if (!mounted) {
+        provider.dispose();
+        return;
+      }
+
+      setState(() {
+        _offlineTileProvider = provider;
+        isOfflineMapLoaded = true;
+        offlineMapName = 'lynq_city.mbtiles';
+      });
+    } catch (e) {
+      debugPrint('Could not restore offline map: $e');
+    }
+  }
+
+  // Select and copy an MBTiles file into app storage.
+  Future<void> loadOfflineMap() async {
+    if (isLoadingOfflineMap) return;
+    
+    setState(() {
+      isLoadingOfflineMap = true;
+    });
+
+    try {
+      // Open the file picker.
+      final selectedFile = await FilePicker.pickFile(
+        type: FileType.custom,
+        allowedExtensions: ['mbtiles'],
+      );
+
+      // User cancelled file selection.
+      if (selectedFile == null) return;
+
+      final directory = await getApplicationDocumentsDirectory();
+
+      final destinationPath =
+          '${directory.path}/lynq_city.mbtiles';
+
+      final destinationFile = File(destinationPath);
+
+      // Copy the selected MBTiles file into app storage.
+      final sink = destinationFile.openWrite();
+
+      await sink.addStream(
+        selectedFile.readAsByteStream(),
+      );
+
+      await sink.close();
+
+      // Open the offline map database.
+      final newProvider = MbTilesTileProvider.fromPath(
+        path: destinationPath,
+      );
+
+      if (!mounted) {
+        newProvider.dispose();
+        return;
+      }
+
+       final oldProvider = _offlineTileProvider;
+
+       setState(() {
+         _offlineTileProvider = newProvider;
+         isOfflineMapLoaded = true;
+         offlineMapName = selectedFile.name;
+       });
+
+       oldProvider?.dispose();
+
+       _showMessage('Offline map loaded successfully.');
+     } catch (e) {
+       _showMessage('Could not load offline map: $e');
+     } finally {
+       if (mounted) {
+         setState(() {
+           isLoadingOfflineMap = false;
+         });
+       }
+     }
+   }
+
   // Request permissions required for nearby communication.
   Future<bool> requestNearbyPermissions() async {
-  try {
-    LocationPermission locationPermission =
-        await Geolocator.checkPermission();
+    try {
+      LocationPermission locationPermission =
+          await Geolocator.checkPermission();
 
-    if (locationPermission == LocationPermission.denied) {
-      locationPermission = await Geolocator.requestPermission();
-    }
+      if (locationPermission == LocationPermission.denied) {
+        locationPermission = await Geolocator.requestPermission();
+      }
 
-    if (locationPermission == LocationPermission.denied ||
-        locationPermission == LocationPermission.deniedForever) {
-      _showMessage('Location permission is required.');
-      return false;
-    }
+      if (locationPermission == LocationPermission.denied ||
+          locationPermission == LocationPermission.deniedForever) {
+        _showMessage('Location permission is required.');
+        return false;
+      }
 
-    final bluetoothResults = await [
-      Permission.bluetoothScan,
-      Permission.bluetoothConnect,
-      Permission.bluetoothAdvertise,
-    ].request();
+      final bluetoothResults = await [
+        Permission.bluetoothScan,
+        Permission.bluetoothConnect,
+        Permission.bluetoothAdvertise,
+      ].request();
 
-    final bluetoothGranted = bluetoothResults.values.every(
-      (permission) => permission.isGranted,
-    );
-
-    if (!bluetoothGranted) {
-      _showMessage(
-        'Please grant Bluetooth Scan, Connect and Advertise permissions.',
+      final bluetoothGranted = bluetoothResults.values.every(
+        (permission) => permission.isGranted,
       );
+
+      if (!bluetoothGranted) {
+        _showMessage(
+          'Please grant Bluetooth Scan, Connect and Advertise permissions.',
+        );
+        return false;
+      }
+
+      final nearbyWifi =
+          await Permission.nearbyWifiDevices.request();
+
+      if (!nearbyWifi.isGranted) {
+        _showMessage('Please grant Nearby Devices permission.');
+        return false;
+      }
+
+      final locationEnabled =
+          await Geolocator.isLocationServiceEnabled();
+
+      if (!locationEnabled) {
+        _showMessage('Please turn on Location/GPS.');
+        return false;
+      }
+
+      return true;
+    } catch (e) {
+      _showMessage('Permission error: $e');
       return false;
     }
-
-    final nearbyWifi =
-        await Permission.nearbyWifiDevices.request();
-
-    if (!nearbyWifi.isGranted) {
-      _showMessage('Please grant Nearby Devices permission.');
-      return false;
-    }
-
-    final locationEnabled =
-        await Geolocator.isLocationServiceEnabled();
-
-    if (!locationEnabled) {
-      _showMessage('Please turn on Location/GPS.');
-      return false;
-    }
-
-    return true;
-  } catch (e) {
-    _showMessage('Permission error: $e');
-    return false;
   }
-}
 
   // Start advertising and discovering nearby LYNQ phones.
   Future<void> startNearby() async {
@@ -196,10 +305,10 @@ class _HomeScreenState extends State<HomeScreen> {
             });
 
             if (deviceName.compareTo(name) < 0 &&
-               !connectedDevices.contains(id) &&
-               !connectionAttempts.contains(id)) {
-             connectionAttempts.add(id);
-             connectToDevice(id);
+                !connectedDevices.contains(id) &&
+                !connectionAttempts.contains(id)) {
+              connectionAttempts.add(id);
+              connectToDevice(id);
             }
           }
         },
@@ -329,16 +438,21 @@ class _HomeScreenState extends State<HomeScreen> {
       );
       return;
     }
+    final messageId =
+        '${DateTime.now().millisecondsSinceEpoch}-${Random().nextInt(9999)}';
+
+    // Mark this message as already processed by the sender.
+    processedMessageIds.add(messageId);
 
     final message = {
       'type': 'SOS',
-      'messageId':
-          '${DateTime.now().millisecondsSinceEpoch}-${Random().nextInt(9999)}',
+      'messageId': messageId,
       'category': selectedCategory,
       'sender': deviceName,
       'latitude': currentPosition?.latitude,
       'longitude': currentPosition?.longitude,
       'timestamp': DateTime.now().toIso8601String(),
+      'hopCount': 0,
     };
 
     final bytes = Uint8List.fromList(
@@ -352,9 +466,7 @@ class _HomeScreenState extends State<HomeScreen> {
         await nearby.sendBytesPayload(endpointId, bytes);
         successfulAttempts++;
       } catch (e) {
-        _showMessage(
-          'Could not send to a connected device: $e',
-        );
+        debugPrint('SOS send failed: $e');
       }
     }
 
@@ -362,21 +474,43 @@ class _HomeScreenState extends State<HomeScreen> {
       _showMessage(
         'SOS sent to $successfulAttempts connected device(s).',
       );
+    } else {
+      _showMessage('SOS could not be delivered.');
     }
   }
 
-  // Receive and display an SOS message.
-  void receiveSOSMessage(String endpointId, Uint8List bytes) {
+  // Receive, display and forward SOS messages.
+  Future<void> receiveSOSMessage(String endpointId, Uint8List bytes,) async {
     try {
       final decoded = jsonDecode(utf8.decode(bytes));
 
-      if (decoded is! Map<String, dynamic> ||
-          decoded['type'] != 'SOS') {
+      if (decoded is! Map<String, dynamic> || decoded['type'] != 'SOS') {
         return;
       }
 
+      final messageId = decoded['messageId']?.toString();
+
+      // Reject messages without an ID.
+      if (messageId == null || messageId.isEmpty) {
+        return;
+     }
+
+      // Prevent duplicate messages and forwarding loops.
+      if (processedMessageIds.contains(messageId)) {
+        debugPrint('Duplicate SOS ignored: $messageId');
+        return;
+      }
+
+      // Mark this message as processed.
+      processedMessageIds.add(messageId);
+
+      final hopCount = decoded['hopCount'] is num
+          ? (decoded['hopCount'] as num).toInt()
+          : 0;
+
       if (!mounted) return;
 
+      // Display the received SOS.
       setState(() {
         receivedMessages.insert(0, decoded);
       });
@@ -384,7 +518,51 @@ class _HomeScreenState extends State<HomeScreen> {
       _showMessage(
         'SOS received: ${decoded['category']}',
       );
+
+      // Stop forwarding when the maximum hop count is reached.
+      if (hopCount >= maxHops) {
+        debugPrint('Maximum hop limit reached for $messageId');
+        return;
+      }
+
+      // Forward the original SOS with an increased hop count.
+      final forwardedMessage = {
+        ...decoded,
+        'hopCount': hopCount + 1,
+      };
+
+      final forwardedBytes = Uint8List.fromList(
+        utf8.encode(jsonEncode(forwardedMessage)),
+      );
+
+      int forwardedCount = 0;
+
+      // Forward to every connected device except the sender.
+      for (final connectedId in connectedDevices.toList()) {
+        if (connectedId == endpointId) {
+          continue;
+        }
+
+        try {
+          await nearby.sendBytesPayload(
+            connectedId,
+            forwardedBytes,
+          );
+
+          forwardedCount++;
+        } catch (e) {
+          debugPrint(
+            'Could not forward SOS to $connectedId: $e',
+          );
+        }
+      }
+
+      debugPrint(
+        'SOS $messageId forwarded to $forwardedCount device(s). '
+        'Hop: ${hopCount + 1}',
+      );
     } catch (e) {
+      debugPrint('Error processing SOS: $e');
       _showMessage('Received an unreadable message.');
     }
   }
@@ -434,6 +612,7 @@ class _HomeScreenState extends State<HomeScreen> {
       if (selectedSOSLocation == null) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
+
           _mapController.move(
             LatLng(position.latitude, position.longitude),
             15,
@@ -467,11 +646,142 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  // Move the map to the location included in an SOS message.
+  void _showSOSLocation(Map<String, dynamic> message) {
+    final latitude = message['latitude'];
+    final longitude = message['longitude'];
+
+    if (latitude is! num || longitude is! num) {
+      _showMessage('Location is unavailable for this SOS.');
+      return;
+    }
+
+    final location = LatLng(
+      latitude.toDouble(),
+      longitude.toDouble(),
+    );
+
+    setState(() {
+      selectedSOSLocation = location;
+      selectedSOSSender = message['sender']?.toString();
+    });
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+
+      _mapController.move(location, 15);
+    });
+
+    _showMessage(
+      'Showing ${message['sender']} location on the map.',
+    );
+  }
+
+  // Create map layers shared by the preview and expanded map.
+  List<Widget> _buildMapLayers() {
+    return [
+      if (_offlineTileProvider != null)
+        TileLayer(
+          tileProvider: _offlineTileProvider!,
+        )
+      else
+        TileLayer(
+          urlTemplate:
+              'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+          userAgentPackageName: 'com.zynex.lynq',
+        ),
+
+      MarkerLayer(
+        markers: [
+          if (currentPosition != null)
+            Marker(
+              point: LatLng(
+                currentPosition!.latitude,
+                currentPosition!.longitude,
+              ),
+              width: 45,
+              height: 45,
+              child: const Icon(
+                Icons.my_location,
+                color: Colors.blue,
+                size: 35,
+              ),
+            ),
+
+          if (selectedSOSLocation != null)
+            Marker(
+              point: selectedSOSLocation!,
+              width: 50,
+              height: 50,
+              child: const Icon(
+                Icons.location_on,
+                color: Colors.red,
+                size: 45,
+              ),
+            ),
+        ],
+      ),
+    ];
+  }
+
+  // Open an expanded map.
+  void _showExpandedMap() {
+    final center = selectedSOSLocation ??
+        (currentPosition != null
+            ? LatLng(
+                currentPosition!.latitude,
+                currentPosition!.longitude,
+              )
+            : const LatLng(20.5937, 78.9629));
+
+    showDialog(
+      context: context,
+      builder: (dialogContext) {
+        return Dialog.fullscreen(
+          child: Scaffold(
+            appBar: AppBar(
+              title: const Text('Location Map'),
+              leading: IconButton(
+                icon: const Icon(Icons.close),
+                onPressed: () => Navigator.pop(dialogContext),
+              ),
+            ),
+            body: FlutterMap(
+              options: MapOptions(
+                initialCenter: center,
+                initialZoom: 16,
+              ),
+              children: [
+                ..._buildMapLayers(),
+
+                const Positioned(
+                  left: 12,
+                  bottom: 12,
+                  child: Text(
+                    '© OpenStreetMap contributors',
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: Colors.black54,
+                      backgroundColor: Colors.white70,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   void dispose() {
     nearby.stopAdvertising();
     nearby.stopDiscovery();
     nearby.stopAllEndpoints();
+
+    _offlineTileProvider?.dispose();
+
     super.dispose();
   }
 
@@ -480,7 +790,7 @@ class _HomeScreenState extends State<HomeScreen> {
     return Scaffold(
       body: SafeArea(
         child: SingleChildScrollView(
-          padding: const EdgeInsets.all(20),
+          padding: const EdgeInsets.fromLTRB(18, 18, 18, 28),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -488,102 +798,84 @@ class _HomeScreenState extends State<HomeScreen> {
               Row(
                 children: [
                   Container(
-                    height: 48,
-                    width: 48,
+                    height: 46,
+                    width: 46,
                     decoration: BoxDecoration(
                       color: const Color(0xFF1769AA),
-                      borderRadius: BorderRadius.circular(14),
+                      borderRadius: BorderRadius.circular(13),
                     ),
                     child: const Icon(
                       Icons.hub_rounded,
                       color: Colors.white,
-                      size: 28,
+                      size: 27,
                     ),
                   ),
                   const SizedBox(width: 12),
-                  const Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'LYNQ',
-                        style: TextStyle(
-                          fontSize: 25,
-                          fontWeight: FontWeight.bold,
-                          letterSpacing: 2,
-                          color: Color(0xFF17324D),
-                        ),
-                      ),
-                      Text(
-                        'Emergency Communication',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: Colors.blueGrey,
-                        ),
-                      ),
-                    ],
+                  const Text(
+                    'LYNQ',
+                    style: TextStyle(
+                      fontSize: 25,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 2,
+                      color: Color(0xFF17324D),
+                    ),
                   ),
                 ],
               ),
 
-              const SizedBox(height: 25),
+              const SizedBox(height: 24),
 
-              // Offline status
-              _sectionCard(
-                child: const Row(
-                  children: [
-                    Icon(
-                      Icons.wifi_off_rounded,
-                      color: Colors.orange,
-                      size: 25,
-                    ),
-                    SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Offline Communication',
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          SizedBox(height: 4),
-                          Text(
-                            'Connect to nearby LYNQ devices without internet.',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: Colors.blueGrey,
-                            ),
-                          ),
-                        ],
+              // Nearby Devices
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'Nearby Devices',
+                      style: TextStyle(
+                        fontSize: 19,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF17324D),
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: isAdvertising && isDiscovering
+                          ? const Color(0xFFE5F5EC)
+                          : const Color(0xFFFFF3E0),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Text(
+                      isAdvertising && isDiscovering
+                          ? 'Searching'
+                          : 'Not searching',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: isAdvertising && isDiscovering
+                            ? Colors.green.shade800
+                            : Colors.orange.shade900,
+                      ),
+                    ),
+                  ),
+                ],
               ),
 
-              const SizedBox(height: 22),
-
-              const Text(
-                'Nearby Devices',
-                style: TextStyle(
-                  fontSize: 19,
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFF17324D),
-                ),
-              ),
-
-              const SizedBox(height: 8),
+              const SizedBox(height: 5),
 
               Text(
-                'Device ID: $deviceName',
+                '$connectionStatus • $deviceName',
                 style: const TextStyle(
                   color: Colors.blueGrey,
-                  fontSize: 12,
+                  fontSize: 11,
                 ),
               ),
 
-              const SizedBox(height: 12),
+              const SizedBox(height: 10),
 
               _sectionCard(
                 child: Column(
@@ -591,210 +883,282 @@ class _HomeScreenState extends State<HomeScreen> {
                   children: [
                     Row(
                       children: [
-                        Icon(
-                          connectedDevices.isEmpty
-                              ? Icons.bluetooth_searching
-                              : Icons.bluetooth_connected,
-                          color: connectedDevices.isEmpty
-                              ? Colors.orange
-                              : Colors.green,
-                          size: 24,
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
+                        const Expanded(
                           child: Text(
-                            connectionStatus,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w600,
-                              fontSize: 13,
+                            'Connected Devices',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
                             ),
                           ),
+                        ),
+                        TextButton(
+                          onPressed: (isAdvertising || isDiscovering)
+                              ? null
+                              : startNearby,
+                          child: const Text('Search'),
                         ),
                       ],
                     ),
 
-                    const SizedBox(height: 15),
-
-                    SizedBox(
-                      width: double.infinity,
-                      child: ElevatedButton.icon(
-                        onPressed:
-                            (isAdvertising || isDiscovering)
-                                ? null
-                                : startNearby,
-                        icon: const Icon(Icons.radar),
-                        label: const Text('Start Nearby Mode'),
-                      ),
-                    ),
-
-                    if (isAdvertising || isDiscovering)
+                    if (connectedDevices.isEmpty)
                       const Padding(
-                        padding: EdgeInsets.only(top: 8),
+                        padding: EdgeInsets.symmetric(vertical: 8),
                         child: Text(
-                          'Your phone is advertising and searching.',
+                          'No devices connected yet.',
                           style: TextStyle(
-                            color: Colors.green,
+                            color: Colors.blueGrey,
                             fontSize: 12,
                           ),
                         ),
-                      ),
+                      )
+                    else
+                      ...connectedDevices.map((id) {
+                        final name =
+                            discoveredDevices[id] ?? 'LYNQ device';
 
-                    const Divider(height: 25),
+                        return ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(
+                            Icons.smartphone,
+                            color: Color(0xFF1769AA),
+                          ),
+                          title: Text(name),
+                          subtitle: const Text('Connected'),
+                          trailing: const Icon(
+                            Icons.check_circle,
+                            color: Colors.green,
+                          ),
+                        );
+                      }),
 
-                    const Text(
-                      'Discovered LYNQ Devices',
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-
-                    const SizedBox(height: 10),
-
-                    if (discoveredDevices.isEmpty)
+                    if (discoveredDevices.isNotEmpty) ...[
+                      const Divider(),
                       const Text(
-                        'No devices found yet. Start Nearby Mode on both phones.',
+                        'Other nearby devices',
                         style: TextStyle(
-                          color: Colors.blueGrey,
                           fontSize: 12,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
-
-                    ...discoveredDevices.entries.map((entry) {
-                      final alreadyConnected =
-                          connectedDevices.contains(entry.key);
-
-                      return ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        leading: const Icon(
-                          Icons.smartphone,
-                          color: Color(0xFF1769AA),
+                      ...discoveredDevices.entries
+                          .where(
+                            (entry) =>
+                                !connectedDevices.contains(entry.key),
+                          )
+                          .map(
+                        (entry) => ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(
+                            Icons.phone_android,
+                            color: Colors.blueGrey,
+                          ),
+                          title: Text(entry.value),
+                          trailing: TextButton(
+                            onPressed: () =>
+                                connectToDevice(entry.key),
+                            child: const Text('Connect'),
+                          ),
                         ),
-                        title: Text(entry.value),
-                        subtitle: Text(
-                          alreadyConnected
-                              ? 'Connected'
-                              : 'Nearby device found',
-                        ),
-                        trailing: alreadyConnected
-                            ? const Icon(
-                                Icons.check_circle,
-                                color: Colors.green,
-                              )
-                            : TextButton(
-                                onPressed: () =>
-                                    connectToDevice(entry.key),
-                                child: const Text('Connect'),
-                              ),
-                      );
-                    }),
+                      ),
+                    ],
 
                     if (connectedDevices.isNotEmpty)
-                      TextButton.icon(
-                        onPressed: () async {
-                          await nearby.stopAllEndpoints();
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton.icon(
+                          onPressed: () async {
+                            await nearby.stopAllEndpoints();
 
-                          if (!mounted) return;
+                            if (!mounted) return;
 
-                          setState(() {
-                            connectedDevices.clear();
-                            connectionStatus = 'Not connected';
-                          });
-                        },
-                        icon: const Icon(Icons.link_off),
-                        label: const Text('Disconnect All'),
+                            setState(() {
+                              connectedDevices.clear();
+                              connectionStatus = 'Not connected';
+                            });
+                          },
+                          icon: const Icon(
+                            Icons.link_off,
+                            size: 17,
+                          ),
+                          label: const Text('Disconnect all'),
+                        ),
                       ),
                   ],
                 ),
               ),
 
-              const SizedBox(height: 28),
+              const SizedBox(height: 22),
 
-              const Text(
-                'Need Emergency Help?',
-                style: TextStyle(
-                  fontSize: 23,
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFF17324D),
-                ),
-              ),
-
-              const SizedBox(height: 7),
-
-              const Text(
-                'Send an emergency request to connected LYNQ devices.',
-                style: TextStyle(
-                  color: Colors.blueGrey,
-                  fontSize: 13,
-                ),
-              ),
-
-              const SizedBox(height: 25),
-
-              // SOS button
-              Center(
-                child: GestureDetector(
-                  onTap: sendSOS,
-                  child: Container(
-                    height: 180,
-                    width: 180,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: const Color(0xFFE53935),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.red.withValues(alpha: 0.22),
-                          blurRadius: 25,
-                          spreadRadius: 5,
-                        ),
-                      ],
-                    ),
-                    child: const Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
+              // Your Location and map preview
+              _sectionCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
                       children: [
-                        Icon(
-                          Icons.sos_rounded,
-                          color: Colors.white,
-                          size: 70,
+                        const Icon(
+                          Icons.location_on,
+                          color: Color(0xFF1769AA),
                         ),
-                        Text(
-                          'SEND SOS',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 19,
-                            fontWeight: FontWeight.bold,
-                            letterSpacing: 1.5,
+                        const SizedBox(width: 8),
+                        const Expanded(
+                          child: Text(
+                            'Your Location',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 16,
+                            ),
                           ),
                         ),
+                        IconButton(
+                          onPressed: isLoadingLocation
+                              ? null
+                              : getCurrentLocation,
+                          icon: const Icon(Icons.refresh),
+                          tooltip: 'Refresh location',
+                        ),
                       ],
                     ),
-                  ),
-                ),
-              ),
 
-              const SizedBox(height: 18),
+                    const SizedBox(height: 5),
 
-              const Center(
-                child: Text(
-                  'Select your emergency type below',
-                  style: TextStyle(
-                    color: Colors.blueGrey,
-                    fontSize: 13,
-                  ),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: SizedBox(
+                        height: 190,
+                        child: Stack(
+                          children: [
+                            FlutterMap(
+                              mapController: _mapController,
+                              options: MapOptions(
+                                initialCenter: selectedSOSLocation ??
+                                    (currentPosition != null
+                                        ? LatLng(
+                                            currentPosition!.latitude,
+                                            currentPosition!.longitude,
+                                          )
+                                        : const LatLng(
+                                            20.5937,
+                                            78.9629,
+                                          )),
+                                initialZoom: 15,
+                              ),
+                              children: _buildMapLayers(),
+                            ),
+
+                            // Map attribution
+                            const Positioned(
+                              left: 8,
+                              bottom: 5,
+                              child: Text(
+                                '© OpenStreetMap contributors',
+                                style: TextStyle(
+                                  fontSize: 9,
+                                  color: Colors.black54,
+                                  backgroundColor: Colors.white70,
+                                ),
+                              ),
+                            ),
+
+                            // Expand map button
+                            Positioned(
+                              right: 8,
+                              bottom: 8,
+                              child: Material(
+                                color: Colors.white,
+                                shape: const CircleBorder(),
+                                elevation: 3,
+                                child: IconButton(
+                                  icon: const Icon(
+                                    Icons.open_in_full,
+                                    size: 19,
+                                    color: Color(0xFF17324D),
+                                  ),
+                                  tooltip: 'Expand map',
+                                  onPressed: _showExpandedMap,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+
+                    const SizedBox(height: 8),
+
+                    Text(
+                      selectedSOSLocation != null
+                          ? 'Showing location shared by ${selectedSOSSender ?? 'SOS sender'}'
+                          : currentPosition != null
+                              ? 'Your current location is marked in blue'
+                              : isLoadingLocation
+                                  ? 'Fetching your location...'
+                                  : locationError ??
+                                      'Waiting for your location',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: Colors.blueGrey,
+                      ),
+                    ),
+
+                    const SizedBox(height: 10),
+
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: isLoadingOfflineMap
+                            ? null
+                            : loadOfflineMap,
+                        icon: isLoadingOfflineMap
+                            ? const SizedBox(
+                                width: 17,
+                                height: 17,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.download_for_offline,
+                              ),
+                        label: Text(
+                          isLoadingOfflineMap
+                              ? 'Loading map...'
+                              : isOfflineMapLoaded
+                                  ? 'Change Offline Map'
+                                  : 'Load Offline City Map',
+                        ),
+                      ),
+                    ),
+
+                    if (isOfflineMapLoaded)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 5),
+                        child: Text(
+                          'Offline map ready: $offlineMapName',
+                          style: const TextStyle(
+                            color: Colors.green,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
               ),
 
               const SizedBox(height: 25),
-
+              // Emergency Category
               const Text(
                 'Emergency Category',
                 style: TextStyle(
-                  fontSize: 17,
+                  fontSize: 18,
                   fontWeight: FontWeight.bold,
                   color: Color(0xFF17324D),
                 ),
               ),
 
-              const SizedBox(height: 14),
+              const SizedBox(height: 12),
 
               GridView.builder(
                 shrinkWrap: true,
@@ -859,127 +1223,73 @@ class _HomeScreenState extends State<HomeScreen> {
 
               const SizedBox(height: 25),
 
-              // GPS location with map preview and SOS sender marker
-              _sectionCard(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Row(
-                          children: [
-                            Icon(
-                              Icons.location_on,
-                              color: Color(0xFF1769AA),
-                            ),
-                            SizedBox(width: 8),
-                            Text(
-                              'Your Location',
-                              style: TextStyle(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 15,
-                              ),
-                            ),
-                          ],
-                        ),
-                        IconButton(
-                          onPressed: isLoadingLocation
-                              ? null
-                              : getCurrentLocation,
-                          icon: const Icon(Icons.refresh),
-                          tooltip: 'Refresh location',
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(12),
-                      child: SizedBox(
-                        height: 190,
-                        child: FlutterMap(
-                          mapController: _mapController,
-                          options: MapOptions(
-                            initialCenter: selectedSOSLocation ??
-                                (currentPosition != null
-                                    ? LatLng(
-                                        currentPosition!.latitude,
-                                        currentPosition!.longitude,
-                                      )
-                                    : const LatLng(20.5937, 78.9629)),
-                            initialZoom: 15,
-                          ),
-                          children: [
-                            TileLayer(
-                              urlTemplate:
-                                  'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                              userAgentPackageName: 'com.zynex.lynq',
-                            ),
-                            MarkerLayer(
-                              markers: [
-                                if (currentPosition != null)
-                                  Marker(
-                                    point: LatLng(
-                                      currentPosition!.latitude,
-                                      currentPosition!.longitude,
-                                    ),
-                                    width: 45,
-                                    height: 45,
-                                    child: const Icon(
-                                      Icons.my_location,
-                                      color: Colors.blue,
-                                      size: 35,
-                                    ),
-                                  ),
-                                if (selectedSOSLocation != null)
-                                  Marker(
-                                    point: selectedSOSLocation!,
-                                    width: 50,
-                                    height: 50,
-                                    child: const Icon(
-                                      Icons.location_on,
-                                      color: Colors.red,
-                                      size: 45,
-                                    ),
-                                  ),
-                              ],
-                            ),
-                            RichAttributionWidget(
-                              attributions: [
-                                TextSourceAttribution(
-                                  'OpenStreetMap contributors',
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      selectedSOSLocation != null
-                          ? 'SOS location: ${selectedSOSSender ?? 'Sender'}'
-                          : currentPosition != null
-                              ? 'Your current position on the map'
-                              : isLoadingLocation
-                                  ? 'Fetching your location...'
-                                  : locationError ?? 'Waiting for location. You can still open an SOS location.',
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: Colors.blueGrey,
-                      ),
-                    ),
-                  ],
+              // Emergency help heading
+              const Center(
+                child: Text(
+                  'Need Emergency Help?',
+                  style: TextStyle(
+                    fontSize: 21,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF17324D),
+                  ),
                 ),
               ),
 
-              const SizedBox(height: 25),
+              const SizedBox(height: 6),
 
-              // Received SOS messages
+              const Center(
+                child: Text(
+                  'Send an emergency request to nearby LYNQ devices.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: Colors.blueGrey,
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+
+              const SizedBox(height: 20),
+
+              // Single SOS button
+              Center(
+                child: GestureDetector(
+                  onTap: sendSOS,
+                  child: Container(
+                    height: 150,
+                    width: 150,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: const Color(0xFFE91E36),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.red.withValues(alpha: 0.22),
+                          blurRadius: 24,
+                          spreadRadius: 4,
+                        ),
+                      ],
+                    ),
+                    child: const Center(
+                      child: Text(
+                        'SOS',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 30,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 2,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+
+              const SizedBox(height: 28),
+
+              // SOS Messages
               const Text(
-                'Received SOS Messages',
+                'SOS Messages',
                 style: TextStyle(
-                  fontSize: 17,
+                  fontSize: 18,
                   fontWeight: FontWeight.bold,
                   color: Color(0xFF17324D),
                 ),
@@ -999,77 +1309,122 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
 
               ...receivedMessages.map((message) {
-                return InkWell(
-                  borderRadius: BorderRadius.circular(15),
-                  onTap: () {
-                    final latitude = message['latitude'];
-                    final longitude = message['longitude'];
+                final latitude = message['latitude'];
+                final longitude = message['longitude'];
 
-                    if (latitude is! num || longitude is! num) {
-                      _showMessage(
-                        'Location is unavailable for this SOS.',
-                      );
-                      return;
-                    }
+                final hasLocation =
+                    latitude is num && longitude is num;
 
-                    final location = LatLng(
-                      latitude.toDouble(),
-                      longitude.toDouble(),
-                    );
+                final timestamp = DateTime.tryParse(
+                  message['timestamp']?.toString() ?? '',
+                );
 
-                    setState(() {
-                      selectedSOSLocation = location;
-                      selectedSOSSender = message['sender']?.toString();
-                    });
+                final readableTime = timestamp == null
+                    ? 'Time unavailable'
+                    : '${timestamp.day.toString().padLeft(2, '0')}/'
+                        '${timestamp.month.toString().padLeft(2, '0')}/'
+                        '${timestamp.year}  '
+                        '${timestamp.hour.toString().padLeft(2, '0')}:'
+                        '${timestamp.minute.toString().padLeft(2, '0')}';
 
-                    // Move the map after the selected SOS marker is rebuilt.
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      if (!mounted) return;
-                      _mapController.move(location, 15);
-                    });
-
-                    _showMessage(
-                      'Showing ${message['sender']} location on map.',
-                    );
-                  },
-                child: Container(
+                return Container(
                   margin: const EdgeInsets.only(bottom: 10),
-                  child: _sectionCard(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            const Icon(
-                              Icons.warning_rounded,
-                              color: Colors.red,
-                            ),
-                            const SizedBox(width: 8),
-                            Text(
-                              'SOS: ${message['category']}',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(15),
+                    onTap: () => _showSOSLocation(message),
+                    child: _sectionCard(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              const Icon(
+                                Icons.warning_rounded,
                                 color: Colors.red,
                               ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        Text('From: ${message['sender']}'),
-                        const SizedBox(height: 4),
-                        Text(
-                          'Location: ${message['latitude'] ?? 'Unavailable'}, '
-                          '${message['longitude'] ?? 'Unavailable'}',
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          'Time: ${message['timestamp']}',
-                          style: const TextStyle(fontSize: 11),
-                        ),
-                      ],
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'Requesting ${message['category'] ?? 'help'}',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xFF17324D),
+                                  ),
+                                ),
+                              ),
+                              const Icon(
+                                Icons.chevron_right,
+                                color: Colors.blueGrey,
+                              ),
+                            ],
+                          ),
+
+                          const SizedBox(height: 9),
+
+                          Row(
+                            children: [
+                              const Icon(
+                                Icons.person_outline,
+                                size: 17,
+                                color: Colors.blueGrey,
+                              ),
+                              const SizedBox(width: 7),
+                              Expanded(
+                                child: Text(
+                                  'From: ${message['sender'] ?? 'Unknown device'}',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+
+                          const SizedBox(height: 6),
+
+                          Row(
+                            children: [
+                              Icon(
+                                Icons.location_on_outlined,
+                                size: 17,
+                                color: hasLocation
+                                    ? Colors.red
+                                    : Colors.grey,
+                              ),
+                              const SizedBox(width: 7),
+                              Text(
+                                hasLocation
+                                    ? 'Tap to view location on map'
+                                    : 'Location unavailable',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+
+                          const SizedBox(height: 6),
+
+                          Row(
+                            children: [
+                              const Icon(
+                                Icons.access_time,
+                                size: 17,
+                                color: Colors.blueGrey,
+                              ),
+                              const SizedBox(width: 7),
+                              Text(
+                                readableTime,
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  color: Colors.blueGrey,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
                   ),
                 );
               }),
@@ -1092,6 +1447,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  // Reusable white card
   Widget _sectionCard({required Widget child}) {
     return Container(
       width: double.infinity,
