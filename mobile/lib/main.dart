@@ -4,7 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_map_mbtiles/flutter_map_mbtiles.dart';
@@ -30,8 +30,35 @@ class LynqApp extends StatelessWidget {
       title: 'LYNQ',
       theme: ThemeData(
         useMaterial3: true,
-        scaffoldBackgroundColor: const Color(0xFFF5F7FA),
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1769AA)),
+        scaffoldBackgroundColor: const Color(0xFFF4F7FB),
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF1769AA),
+          brightness: Brightness.light,
+        ),
+        textTheme: const TextTheme(
+          headlineSmall: TextStyle(
+            color: Color(0xFF142B45),
+            fontSize: 24,
+            fontWeight: FontWeight.w800,
+            letterSpacing: -0.6,
+          ),
+          titleLarge: TextStyle(
+            color: Color(0xFF142B45),
+            fontSize: 20,
+            fontWeight: FontWeight.w800,
+            letterSpacing: -0.35,
+          ),
+          titleMedium: TextStyle(
+            color: Color(0xFF142B45),
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+          ),
+          bodyMedium: TextStyle(
+            color: Color(0xFF536579),
+            fontSize: 14,
+            height: 1.4,
+          ),
+        ),
       ),
       home: const HomeScreen(),
     );
@@ -69,6 +96,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   bool isAdvertising = false;
   bool isDiscovering = false;
+  bool isStartingNearby = false;
 
   String connectionStatus = 'Not connected';
 
@@ -241,13 +269,6 @@ class _HomeScreenState extends State<HomeScreen> {
         return false;
       }
 
-      final locationEnabled = await Geolocator.isLocationServiceEnabled();
-
-      if (!locationEnabled) {
-        _showMessage('Please turn on Location/GPS.');
-        return false;
-      }
-
       return true;
     } catch (e) {
       _showMessage('Permission error: $e');
@@ -255,17 +276,124 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  // Check whether Bluetooth and Location services are switched on.
+  // If either service is off, keep showing the prompt until the user retries
+  // after enabling it or chooses to cancel.
+  Future<bool> _ensureRequiredServicesEnabled() async {
+    while (mounted) {
+      final bluetoothEnabled =
+          await Permission.bluetooth.serviceStatus.isEnabled;
+      final locationEnabled = await Geolocator.isLocationServiceEnabled();
+
+      if (!mounted) return false;
+
+      if (bluetoothEnabled && locationEnabled) {
+        return true;
+      }
+
+      final missingServices = <String>[
+        if (!bluetoothEnabled) 'Bluetooth',
+        if (!locationEnabled) 'Location / GPS',
+      ];
+
+      final shouldRetry = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) {
+          return AlertDialog(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
+            ),
+            title: const Row(
+              children: [
+                Icon(Icons.settings_rounded, color: Color(0xFF1769AA)),
+                SizedBox(width: 10),
+                Expanded(child: Text('Enable Required Services')),
+              ],
+            ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'LYNQ needs Bluetooth and Location/GPS to discover nearby '
+                  'devices and share emergency locations.',
+                ),
+                const SizedBox(height: 14),
+                const Text(
+                  'Please turn on the following service(s):',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 8),
+                ...missingServices.map(
+                  (service) => Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.error_outline,
+                          color: Colors.red,
+                          size: 19,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(child: Text(service)),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'You can enable them from your phone settings or Quick '
+                  'Settings, then tap Retry.',
+                  style: TextStyle(fontSize: 12, color: Colors.blueGrey),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF1769AA),
+                  foregroundColor: Colors.white,
+                ),
+                child: const Text('Retry'),
+              ),
+            ],
+          );
+        },
+      );
+
+      if (shouldRetry != true) {
+        return false;
+      }
+    }
+
+    return false;
+  }
+
   // Start advertising and discovering nearby LYNQ phones.
   Future<void> startNearby() async {
-    if (isAdvertising || isDiscovering) return;
+    if (isAdvertising || isDiscovering || isStartingNearby) return;
 
-    final permissionsGranted = await requestNearbyPermissions();
-
-    if (!permissionsGranted || !mounted) return;
-
-    await getCurrentLocation();
+    isStartingNearby = true;
 
     try {
+      final permissionsGranted = await requestNearbyPermissions();
+
+      if (!permissionsGranted || !mounted) return;
+
+      final servicesEnabled = await _ensureRequiredServicesEnabled();
+
+      if (!servicesEnabled || !mounted) return;
+
+      await getCurrentLocation();
+
+      if (!mounted) return;
+
       final advertisingStarted = await nearby.startAdvertising(
         deviceName,
         Strategy.P2P_CLUSTER,
@@ -320,6 +448,8 @@ class _HomeScreenState extends State<HomeScreen> {
       _showMessage('Nearby mode started. Looking for other LYNQ phones.');
     } catch (e) {
       _showMessage('Could not start nearby mode: $e');
+    } finally {
+      isStartingNearby = false;
     }
   }
 
@@ -983,92 +1113,164 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    const navy = Color(0xFF142B45);
+    const blue = Color(0xFF1769AA);
+    const muted = Color(0xFF65778A);
+    const surface = Colors.white;
+
     return Scaffold(
+      backgroundColor: const Color(0xFFF4F7FB),
       body: SafeArea(
         child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(18, 18, 18, 28),
+          physics: const BouncingScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(20, 18, 20, 34),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // LYNQ header
+              // Brand header
               Row(
                 children: [
                   Container(
-                    height: 46,
-                    width: 46,
+                    height: 48,
+                    width: 48,
                     decoration: BoxDecoration(
-                      color: const Color(0xFF1769AA),
-                      borderRadius: BorderRadius.circular(13),
+                      gradient: const LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [Color(0xFF2385C8), Color(0xFF12558F)],
+                      ),
+                      borderRadius: BorderRadius.circular(16),
+                      boxShadow: [
+                        BoxShadow(
+                          color: blue.withValues(alpha: 0.20),
+                          blurRadius: 16,
+                          offset: const Offset(0, 7),
+                        ),
+                      ],
                     ),
                     child: const Icon(
                       Icons.hub_rounded,
                       color: Colors.white,
-                      size: 27,
+                      size: 28,
                     ),
                   ),
-                  const SizedBox(width: 12),
-                  const Text(
-                    'LYNQ',
-                    style: TextStyle(
-                      fontSize: 25,
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 2,
-                      color: Color(0xFF17324D),
+                  const SizedBox(width: 13),
+                  const Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'LYNQ',
+                        style: TextStyle(
+                          color: navy,
+                          fontSize: 27,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 1.2,
+                          height: 1,
+                        ),
+                      ),
+                      SizedBox(height: 5),
+                      Text(
+                        'CONNECTING BEYOND NETWORKS',
+                        style: TextStyle(
+                          color: muted,
+                          fontSize: 9,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 1.05,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const Spacer(),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: surface,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: const Color(0xFFE6ECF2)),
+                    ),
+                    child: const Icon(
+                      Icons.shield_outlined,
+                      color: blue,
+                      size: 21,
                     ),
                   ),
                 ],
               ),
 
-              const SizedBox(height: 24),
+              const SizedBox(height: 30),
 
-              // Nearby Devices
+              // Nearby connectivity
               Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
                   const Expanded(
                     child: Text(
-                      'Nearby Devices',
+                      'Nearby network',
                       style: TextStyle(
-                        fontSize: 19,
-                        fontWeight: FontWeight.bold,
-                        color: Color(0xFF17324D),
+                        fontSize: 21,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.45,
+                        color: navy,
                       ),
                     ),
                   ),
                   Container(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
+                      horizontal: 11,
+                      vertical: 7,
                     ),
                     decoration: BoxDecoration(
                       color: isAdvertising && isDiscovering
-                          ? const Color(0xFFE5F5EC)
-                          : const Color(0xFFFFF3E0),
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: Text(
-                      isAdvertising && isDiscovering
-                          ? 'Searching'
-                          : 'Not searching',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
+                          ? const Color(0xFFE7F6EE)
+                          : const Color(0xFFFFF3E5),
+                      borderRadius: BorderRadius.circular(30),
+                      border: Border.all(
                         color: isAdvertising && isDiscovering
-                            ? Colors.green.shade800
-                            : Colors.orange.shade900,
+                            ? const Color(0xFFCBEBD8)
+                            : const Color(0xFFF7DFC2),
                       ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: isAdvertising && isDiscovering
+                                ? const Color(0xFF23965B)
+                                : const Color(0xFFE28A28),
+                          ),
+                        ),
+                        const SizedBox(width: 7),
+                        Text(
+                          isAdvertising && isDiscovering
+                              ? 'Searching'
+                              : 'Not searching',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: isAdvertising && isDiscovering
+                                ? const Color(0xFF187346)
+                                : const Color(0xFFAD641C),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ],
               ),
-
-              const SizedBox(height: 5),
-
+              const SizedBox(height: 6),
               Text(
-                '$connectionStatus • $deviceName',
-                style: const TextStyle(color: Colors.blueGrey, fontSize: 11),
+                '$connectionStatus  ·  $deviceName',
+                style: const TextStyle(
+                  color: muted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
-
-              const SizedBox(height: 10),
+              const SizedBox(height: 14),
 
               _sectionCard(
                 child: Column(
@@ -1078,57 +1280,128 @@ class _HomeScreenState extends State<HomeScreen> {
                       children: [
                         const Expanded(
                           child: Text(
-                            'Connected Devices',
-                            style: TextStyle(fontWeight: FontWeight.bold),
+                            'Connected devices',
+                            style: TextStyle(
+                              color: navy,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w800,
+                            ),
                           ),
                         ),
-                        TextButton(
+                        TextButton.icon(
                           onPressed: (isAdvertising || isDiscovering)
                               ? null
                               : startNearby,
-                          child: const Text('Search'),
+                          icon: const Icon(Icons.radar_rounded, size: 17),
+                          label: const Text('Search'),
+                          style: TextButton.styleFrom(
+                            foregroundColor: blue,
+                            textStyle: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
                         ),
                       ],
                     ),
-
+                    const SizedBox(height: 5),
                     if (connectedDevices.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 8),
-                        child: Text(
-                          'No devices connected yet.',
-                          style: TextStyle(
-                            color: Colors.blueGrey,
-                            fontSize: 12,
-                          ),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 13,
+                          vertical: 15,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF6F9FC),
+                          borderRadius: BorderRadius.circular(13),
+                        ),
+                        child: const Row(
+                          children: [
+                            Icon(
+                              Icons.devices_other_rounded,
+                              color: Color(0xFF91A1B1),
+                              size: 20,
+                            ),
+                            SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                'No devices connected yet.',
+                                style: TextStyle(
+                                  color: muted,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       )
                     else
                       ...connectedDevices.map((id) {
                         final name = discoveredDevices[id] ?? 'LYNQ device';
-
-                        return ListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          leading: const Icon(
-                            Icons.smartphone,
-                            color: Color(0xFF1769AA),
+                        return Container(
+                          margin: const EdgeInsets.only(top: 7),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 9,
                           ),
-                          title: Text(name),
-                          subtitle: const Text('Connected'),
-                          trailing: const Icon(
-                            Icons.check_circle,
-                            color: Colors.green,
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF3F9FF),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.smartphone_rounded,
+                                color: blue,
+                                size: 21,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      name,
+                                      style: const TextStyle(
+                                        color: navy,
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    const Text(
+                                      'Connected',
+                                      style: TextStyle(
+                                        color: Color(0xFF238451),
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const Icon(
+                                Icons.check_circle_rounded,
+                                color: Color(0xFF23965B),
+                                size: 20,
+                              ),
+                            ],
                           ),
                         );
                       }),
-
-                    if (discoveredDevices.isNotEmpty) ...[
-                      const Divider(),
-                      const Text(
-                        'Other nearby devices',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
+                    if (discoveredDevices.entries.any(
+                      (entry) =>
+                          !connectedDevices.contains(entry.key) &&
+                          !connectionAttempts.contains(entry.key),
+                    )) ...[
+                      const Padding(
+                        padding: EdgeInsets.only(top: 14, bottom: 5),
+                        child: Text(
+                          'AVAILABLE NEARBY',
+                          style: TextStyle(
+                            color: muted,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 1,
+                          ),
                         ),
                       ),
                       ...discoveredDevices.entries
@@ -1138,17 +1411,31 @@ class _HomeScreenState extends State<HomeScreen> {
                                 !connectionAttempts.contains(entry.key),
                           )
                           .map(
-                            (entry) => ListTile(
-                              dense: true,
-                              contentPadding: EdgeInsets.zero,
-                              leading: const Icon(
-                                Icons.phone_android,
-                                color: Colors.blueGrey,
-                              ),
-                              title: Text(entry.value),
-                              trailing: TextButton(
-                                onPressed: () => connectToDevice(entry.key),
-                                child: const Text('Connect'),
+                            (entry) => Padding(
+                              padding: const EdgeInsets.only(top: 5),
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.phone_android_rounded,
+                                    color: muted,
+                                    size: 20,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      entry.value,
+                                      style: const TextStyle(
+                                        color: navy,
+                                        fontWeight: FontWeight.w600,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                  ),
+                                  TextButton(
+                                    onPressed: () => connectToDevice(entry.key),
+                                    child: const Text('Connect'),
+                                  ),
+                                ],
                               ),
                             ),
                           ),
@@ -1159,20 +1446,33 @@ class _HomeScreenState extends State<HomeScreen> {
 
               const SizedBox(height: 22),
 
-              // Your Location and map preview
+              // Location card
               _sectionCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(
                       children: [
-                        const Icon(Icons.location_on, color: Color(0xFF1769AA)),
-                        const SizedBox(width: 8),
+                        Container(
+                          height: 36,
+                          width: 36,
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFEAF4FD),
+                            borderRadius: BorderRadius.circular(11),
+                          ),
+                          child: const Icon(
+                            Icons.location_on_rounded,
+                            color: blue,
+                            size: 21,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
                         const Expanded(
                           child: Text(
-                            'Your Location',
+                            'Your location',
                             style: TextStyle(
-                              fontWeight: FontWeight.bold,
+                              color: navy,
+                              fontWeight: FontWeight.w800,
                               fontSize: 16,
                             ),
                           ),
@@ -1181,25 +1481,37 @@ class _HomeScreenState extends State<HomeScreen> {
                           onPressed: isLoadingLocation
                               ? null
                               : getCurrentLocation,
-                          icon: const Icon(Icons.refresh),
                           tooltip: 'Refresh location',
+                          style: IconButton.styleFrom(
+                            backgroundColor: const Color(0xFFF2F6FA),
+                          ),
+                          icon: isLoadingLocation
+                              ? const SizedBox(
+                                  height: 18,
+                                  width: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.refresh_rounded,
+                                  color: blue,
+                                  size: 21,
+                                ),
                         ),
                       ],
                     ),
-
-                    const SizedBox(height: 5),
-
+                    const SizedBox(height: 13),
                     ClipRRect(
-                      borderRadius: BorderRadius.circular(12),
+                      borderRadius: BorderRadius.circular(16),
                       child: SizedBox(
-                        height: 190,
+                        height: 205,
                         child: Stack(
                           children: [
                             FlutterMap(
                               mapController: _mapController,
                               options: MapOptions(
-                                initialCenter:
-                                    selectedSOSLocation ??
+                                initialCenter: selectedSOSLocation ??
                                     (currentPosition != null
                                         ? LatLng(
                                             currentPosition!.latitude,
@@ -1210,11 +1522,9 @@ class _HomeScreenState extends State<HomeScreen> {
                               ),
                               children: _buildMapLayers(),
                             ),
-
-                            // Map attribution
                             const Positioned(
-                              left: 8,
-                              bottom: 5,
+                              left: 9,
+                              bottom: 7,
                               child: Text(
                                 '© OpenStreetMap contributors',
                                 style: TextStyle(
@@ -1224,20 +1534,18 @@ class _HomeScreenState extends State<HomeScreen> {
                                 ),
                               ),
                             ),
-
-                            // Expand map button
                             Positioned(
-                              right: 8,
-                              bottom: 8,
+                              right: 10,
+                              bottom: 10,
                               child: Material(
                                 color: Colors.white,
                                 shape: const CircleBorder(),
-                                elevation: 3,
+                                elevation: 4,
                                 child: IconButton(
                                   icon: const Icon(
-                                    Icons.open_in_full,
+                                    Icons.open_in_full_rounded,
                                     size: 19,
-                                    color: Color(0xFF17324D),
+                                    color: navy,
                                   ),
                                   tooltip: 'Expand map',
                                   onPressed: _showExpandedMap,
@@ -1248,39 +1556,58 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ),
                     ),
-
-                    const SizedBox(height: 8),
-
-                    Text(
-                      selectedSOSLocation != null
-                          ? 'Showing location shared by ${selectedSOSSender ?? 'SOS sender'}'
-                          : currentPosition != null
-                          ? 'Your current location is marked in blue'
-                          : isLoadingLocation
-                          ? 'Fetching your location...'
-                          : locationError ?? 'Waiting for your location',
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: Colors.blueGrey,
-                      ),
+                    const SizedBox(height: 11),
+                    Row(
+                      children: [
+                        Icon(
+                          currentPosition != null
+                              ? Icons.my_location_rounded
+                              : Icons.info_outline_rounded,
+                          color: currentPosition != null ? blue : muted,
+                          size: 16,
+                        ),
+                        const SizedBox(width: 7),
+                        Expanded(
+                          child: Text(
+                            selectedSOSLocation != null
+                                ? 'Showing location shared by ${selectedSOSSender ?? 'SOS sender'}'
+                                : currentPosition != null
+                                    ? 'Your current location is marked in blue'
+                                    : isLoadingLocation
+                                        ? 'Fetching your location...'
+                                        : locationError ??
+                                            'Waiting for your location',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: muted,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
               ),
 
-              const SizedBox(height: 25),
-              // Emergency Category
+              const SizedBox(height: 29),
+
+              // Emergency category
               const Text(
-                'Emergency Category',
+                'Emergency category',
                 style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFF17324D),
+                  fontSize: 21,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: -0.45,
+                  color: navy,
                 ),
               ),
-
-              const SizedBox(height: 12),
-
+              const SizedBox(height: 5),
+              const Text(
+                'Choose the type of assistance you need.',
+                style: TextStyle(color: muted, fontSize: 13),
+              ),
+              const SizedBox(height: 15),
               GridView.builder(
                 shrinkWrap: true,
                 physics: const NeverScrollableScrollPhysics(),
@@ -1289,258 +1616,374 @@ class _HomeScreenState extends State<HomeScreen> {
                   crossAxisCount: 2,
                   crossAxisSpacing: 12,
                   mainAxisSpacing: 12,
-                  childAspectRatio: 2.1,
+                  childAspectRatio: 1.9,
                 ),
                 itemBuilder: (context, index) {
                   final category = categories[index];
-
                   final isSelected = selectedCategory == category['name'];
 
-                  return GestureDetector(
-                    onTap: () {
-                      setState(() {
-                        selectedCategory = category['name'];
-                      });
-                    },
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: isSelected
-                            ? const Color(0xFFE4F0FC)
-                            : Colors.white,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
+                  return Semantics(
+                    button: true,
+                    selected: isSelected,
+                    label: '${category['name']} emergency category',
+                    child: GestureDetector(
+                      onTap: () {
+                        setState(() {
+                          selectedCategory = category['name'];
+                        });
+                      },
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        decoration: BoxDecoration(
                           color: isSelected
-                              ? const Color(0xFF1769AA)
-                              : const Color(0xFFE3EAF0),
-                          width: isSelected ? 1.8 : 1,
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                            category['icon'],
-                            color: const Color(0xFF1769AA),
-                            size: 23,
+                              ? const Color(0xFFEAF4FD)
+                              : surface,
+                          borderRadius: BorderRadius.circular(17),
+                          border: Border.all(
+                            color: isSelected
+                                ? blue
+                                : const Color(0xFFE5EBF1),
+                            width: isSelected ? 1.7 : 1,
                           ),
-                          const SizedBox(width: 8),
-                          Flexible(
-                            child: Text(
+                          boxShadow: [
+                            BoxShadow(
+                              color: const Color(0xFF17324D).withValues(
+                                alpha: isSelected ? 0.07 : 0.035,
+                              ),
+                              blurRadius: 12,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
+                        ),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              category['icon'],
+                              color: blue,
+                              size: 25,
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
                               category['name'],
+                              textAlign: TextAlign.center,
                               style: const TextStyle(
-                                fontWeight: FontWeight.w600,
+                                color: navy,
+                                fontWeight: FontWeight.w700,
                                 fontSize: 12,
                               ),
                             ),
-                          ),
-                        ],
+                            if (isSelected) ...[
+                              const SizedBox(height: 5),
+                              const Text(
+                                'SELECTED',
+                                style: TextStyle(
+                                  color: blue,
+                                  fontSize: 8,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 1,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
                       ),
                     ),
                   );
                 },
               ),
 
-              const SizedBox(height: 25),
+              const SizedBox(height: 31),
 
-              // Emergency help heading
+              // SOS action
               const Center(
                 child: Text(
-                  'Need Emergency Help?',
+                  'Need emergency help?',
                   style: TextStyle(
-                    fontSize: 21,
-                    fontWeight: FontWeight.bold,
-                    color: Color(0xFF17324D),
+                    fontSize: 22,
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: -0.6,
+                    color: navy,
                   ),
                 ),
               ),
-
-              const SizedBox(height: 6),
-
+              const SizedBox(height: 7),
               const Center(
                 child: Text(
                   'Send an emergency request to nearby LYNQ devices.',
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.blueGrey, fontSize: 12),
+                  style: TextStyle(
+                    color: muted,
+                    fontSize: 13,
+                    height: 1.45,
+                  ),
                 ),
               ),
-
-              const SizedBox(height: 20),
-
-              // Single SOS button
+              const SizedBox(height: 21),
               Center(
                 child: GestureDetector(
                   onTap: sendSOS,
                   child: Container(
-                    height: 150,
-                    width: 150,
+                    height: 158,
+                    width: 158,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
-                      color: const Color(0xFFE91E36),
+                      gradient: const LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [Color(0xFFFF4052), Color(0xFFD91432)],
+                      ),
+                      border: Border.all(
+                        color: Colors.white,
+                        width: 6,
+                      ),
                       boxShadow: [
                         BoxShadow(
-                          color: Colors.red.withValues(alpha: 0.22),
-                          blurRadius: 24,
-                          spreadRadius: 4,
+                          color: const Color(0xFFE91E36).withValues(alpha: 0.23),
+                          blurRadius: 25,
+                          spreadRadius: 2,
+                          offset: const Offset(0, 9),
                         ),
                       ],
                     ),
                     child: const Center(
-                      child: Text(
-                        'SOS',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 30,
-                          fontWeight: FontWeight.bold,
-                          letterSpacing: 2,
-                        ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            'SOS',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 31,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: 2.2,
+                              height: 1,
+                            ),
+                          ),
+                          SizedBox(height: 7),
+                          Text(
+                            'SEND ALERT',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 9,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 1.3,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
                 ),
               ),
 
-              const SizedBox(height: 28),
+              const SizedBox(height: 32),
 
-              // SOS Messages
-              const Text(
-                'SOS Messages',
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFF17324D),
-                ),
+              // Received SOS requests
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'SOS messages',
+                      style: TextStyle(
+                        fontSize: 21,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.4,
+                        color: navy,
+                      ),
+                    ),
+                  ),
+                  if (receivedMessages.isNotEmpty)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFFEDEF),
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Text(
+                        '${receivedMessages.length} received',
+                        style: const TextStyle(
+                          color: Color(0xFFC82B3D),
+                          fontSize: 10,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                ],
               ),
-
-              const SizedBox(height: 10),
-
+              const SizedBox(height: 12),
               if (receivedMessages.isEmpty)
                 _sectionCard(
-                  child: const Text(
-                    'No SOS messages received yet.',
-                    style: TextStyle(color: Colors.blueGrey, fontSize: 12),
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 8),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.inbox_outlined,
+                          color: Color(0xFF9AA9B8),
+                          size: 22,
+                        ),
+                        SizedBox(width: 11),
+                        Expanded(
+                          child: Text(
+                            'No SOS messages received yet.',
+                            style: TextStyle(
+                              color: muted,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-
               ...receivedMessages.map((message) {
                 final latitude = message['latitude'];
                 final longitude = message['longitude'];
-
                 final hasLocation = latitude is num && longitude is num;
-
                 final timestamp = DateTime.tryParse(
                   message['timestamp']?.toString() ?? '',
                 );
-
                 final readableTime = timestamp == null
                     ? 'Time unavailable'
                     : '${timestamp.day.toString().padLeft(2, '0')}/'
-                          '${timestamp.month.toString().padLeft(2, '0')}/'
-                          '${timestamp.year}  '
-                          '${timestamp.hour.toString().padLeft(2, '0')}:'
-                          '${timestamp.minute.toString().padLeft(2, '0')}';
+                        '${timestamp.month.toString().padLeft(2, '0')}/'
+                        '${timestamp.year}  '
+                        '${timestamp.hour.toString().padLeft(2, '0')}:'
+                        '${timestamp.minute.toString().padLeft(2, '0')}';
 
                 return Container(
-                  margin: const EdgeInsets.only(bottom: 10),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(15),
-                    onTap: () => _showSOSLocation(message),
-                    child: _sectionCard(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              const Icon(
-                                Icons.warning_rounded,
-                                color: Colors.red,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  'Requesting ${message['category'] ?? 'help'}',
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    color: Color(0xFF17324D),
+                  margin: const EdgeInsets.only(bottom: 11),
+                  child: Material(
+                    color: surface,
+                    borderRadius: BorderRadius.circular(17),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(17),
+                      onTap: () => _showSOSLocation(message),
+                      child: Container(
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(17),
+                          border: Border.all(
+                            color: const Color(0xFFE5EBF1),
+                          ),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Container(
+                                  height: 36,
+                                  width: 36,
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFFFECEE),
+                                    borderRadius: BorderRadius.circular(11),
+                                  ),
+                                  child: const Icon(
+                                    Icons.warning_amber_rounded,
+                                    color: Color(0xFFD92D43),
+                                    size: 21,
                                   ),
                                 ),
-                              ),
-                              const Icon(
-                                Icons.chevron_right,
-                                color: Colors.blueGrey,
-                              ),
-                            ],
-                          ),
-
-                          const SizedBox(height: 9),
-
-                          Row(
-                            children: [
-                              const Icon(
-                                Icons.person_outline,
-                                size: 17,
-                                color: Colors.blueGrey,
-                              ),
-                              const SizedBox(width: 7),
-                              Expanded(
-                                child: Text(
-                                  'From: ${message['sender'] ?? 'Unknown device'}',
-                                  style: const TextStyle(fontSize: 12),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    'Requesting ${message['category'] ?? 'help'}',
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w800,
+                                      color: navy,
+                                      fontSize: 14,
+                                    ),
+                                  ),
                                 ),
-                              ),
-                            ],
-                          ),
-
-                          const SizedBox(height: 6),
-
-                          Row(
-                            children: [
-                              Icon(
-                                Icons.location_on_outlined,
-                                size: 17,
-                                color: hasLocation ? Colors.red : Colors.grey,
-                              ),
-                              const SizedBox(width: 7),
-                              Text(
-                                hasLocation
-                                    ? 'Tap to view location on map'
-                                    : 'Location unavailable',
-                                style: const TextStyle(fontSize: 12),
-                              ),
-                            ],
-                          ),
-
-                          const SizedBox(height: 6),
-
-                          Row(
-                            children: [
-                              const Icon(
-                                Icons.access_time,
-                                size: 17,
-                                color: Colors.blueGrey,
-                              ),
-                              const SizedBox(width: 7),
-                              Text(
-                                readableTime,
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  color: Colors.blueGrey,
+                                const Icon(
+                                  Icons.chevron_right_rounded,
+                                  color: muted,
                                 ),
-                              ),
-                            ],
-                          ),
-                        ],
+                              ],
+                            ),
+                            const SizedBox(height: 13),
+                            Row(
+                              children: [
+                                const Icon(
+                                  Icons.person_outline_rounded,
+                                  size: 16,
+                                  color: muted,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    'From: ${message['sender'] ?? 'Unknown device'}',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      color: muted,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            Row(
+                              children: [
+                                Icon(
+                                  Icons.location_on_outlined,
+                                  size: 16,
+                                  color: hasLocation
+                                      ? const Color(0xFFD92D43)
+                                      : muted,
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  hasLocation
+                                      ? 'Tap to view location on map'
+                                      : 'Location unavailable',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: muted,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            Row(
+                              children: [
+                                const Icon(
+                                  Icons.access_time_rounded,
+                                  size: 16,
+                                  color: muted,
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  readableTime,
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    color: muted,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 );
               }),
 
-              const SizedBox(height: 20),
-
+              const SizedBox(height: 24),
               const Center(
                 child: Text(
-                  'LYNQ • Connecting Beyond Networks',
-                  style: TextStyle(color: Colors.blueGrey, fontSize: 11),
+                  'LYNQ  ·  Connecting Beyond Networks',
+                  style: TextStyle(
+                    color: Color(0xFF8796A5),
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.2,
+                  ),
                 ),
               ),
             ],
@@ -1554,11 +1997,18 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _sectionCard({required Widget child}) {
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(15),
+      padding: const EdgeInsets.all(17),
       decoration: BoxDecoration(
         color: Colors.white,
-        borderRadius: BorderRadius.circular(15),
-        border: Border.all(color: const Color(0xFFE3EAF0)),
+        borderRadius: BorderRadius.circular(19),
+        border: Border.all(color: const Color(0xFFE7EDF3)),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFF18334D).withValues(alpha: 0.035),
+            blurRadius: 18,
+            offset: const Offset(0, 6),
+          ),
+        ],
       ),
       child: child,
     );
@@ -1611,10 +2061,7 @@ class SOSDetailsPage extends StatelessWidget {
             (senderLocation.longitude + receiverLocation.longitude) / 2,
           );
 
-    final points = <LatLng>[
-      senderLocation,
-      if (receiverLocation != null) receiverLocation,
-    ];
+    final points = <LatLng>[senderLocation, ?receiverLocation];
 
     final bounds = LatLngBounds.fromPoints(points);
 
